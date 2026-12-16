@@ -17,11 +17,23 @@ import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.block.BaseFireBlock;
+import net.minecraft.world.level.block.CactusBlock;
+import net.minecraft.world.level.block.CampfireBlock;
+import net.minecraft.world.level.block.LavaCauldronBlock;
+import net.minecraft.world.level.block.MagmaBlock;
+import net.minecraft.world.level.block.PowderSnowBlock;
+import net.minecraft.world.level.block.SpeleothemBlock;
+import net.minecraft.world.level.block.SweetBerryBushBlock;
+import net.minecraft.world.level.block.WitherRoseBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.BooleanOp;
+import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.Locale;
@@ -60,9 +72,9 @@ public class dclip extends Module {
         .build()
     );
 
-    private final Setting<Boolean> avoidLiquids = sgGeneral.add(new BoolSetting.Builder()
-        .name("avoid-liquids")
-        .description("Skips caves that have water or lava where you would land.")
+    private final Setting<Boolean> avoidHazards = sgGeneral.add(new BoolSetting.Builder()
+        .name("avoid-hazards")
+        .description("Skips landing spots with lava, fire, magma, cacti, or other blocks that hurt you. Water, vines, ladders, doors, and signs are fine.")
         .defaultValue(true)
         .build()
     );
@@ -512,112 +524,134 @@ public class dclip extends Module {
         return packets > MAX_PACKETS ? 1 : packets;
     }
 
-    // Looks for the lowest open run below the player that has a solid floor
+    // Looks for the lowest open space below the player that has a solid floor
     private double findSpaceBelow(int x, int z) {
-        int worldMinY = mc.level.getMinY();
-        int startY = Mth.floor(mc.player.getY()) - 1;
-        int lowestY = Math.max(worldMinY, startY - maxDistance.get());
+        int feetBlockY = Mth.floor(mc.player.getY());
+        int highestFloorY = feetBlockY - 1 - minHeight.get();
+        int lowestFloorY = Math.max(mc.level.getMinY(), feetBlockY - 2 - maxDistance.get());
+        LandingArea area = createLandingArea(x, z);
 
-        int runTop = -1;
-
-        for (int y = startY; y >= lowestY; y--) {
-            mutablePos.set(x, y, z);
-
-            // Solid blocks break the current open run, open blocks extend it
-            if (!isOpen(mutablePos)) {
-                runTop = -1;
-                continue;
-            }
-
-            if (runTop == -1) runTop = y;
-            if (runTop - y + 1 < minHeight.get()) continue;
-
-            // The block below the run has to be something we can land on
-            double floorTop = floorTopAt(x, y - 1, z);
-            if (Double.isNaN(floorTop)) continue;
-
-            // Skip if the spot we would stand in is filled with water or lava
-            if (avoidLiquids.get() && isLiquid(x, y, z)) continue;
-
-            double landingY = (y - 1) + floorTop;
-
-            // Skip if our bounding box doesn't fit there or an entity is in the way (the server rejects moving into entities)
-            if (isLandingSpotBlocked(x, z, landingY)) continue;
-
-            return landingY;
+        for (int floorY = highestFloorY; floorY >= lowestFloorY; floorY--) {
+            double landingY = landingYAt(x, floorY, z, area);
+            if (Double.isNaN(landingY)) continue;
+            if (isValidLanding(landingY, area)) return landingY;
         }
 
         return Double.NaN;
     }
 
-    // Looks for the lowest open run above the player that has a solid block below it to stand on
+    // Looks for the lowest open space above the player that has a solid block below it to stand on
     private double findSpaceAbove(int x, int z) {
-        int startY = Mth.floor(mc.player.getY()) + 2; // First block above the player's body
+        int feetBlockY = Mth.floor(mc.player.getY());
+        int startY = feetBlockY + 2; // First block above the player's body
         int highestY = Math.min(mc.level.getMaxY(), startY + maxDistance.get());
+        int lowestFloorY = feetBlockY + 1;
+        int highestFloorY = highestY - minHeight.get();
+        LandingArea area = createLandingArea(x, z);
 
-        int runBottom = 0;
-        boolean inRun = false;
-        boolean canLand = false;
-        double floorTop = 0;
-
-        for (int y = startY; y <= highestY; y++) {
-            mutablePos.set(x, y, z);
-
-            // Solid blocks break the current open run, open blocks extend it
-            if (!isOpen(mutablePos)) {
-                inRun = false;
-                continue;
-            }
-
-            if (!inRun) {
-                inRun = true;
-                runBottom = y;
-
-                // To stand at the bottom of this run, the block below it has to be something we can land on
-                floorTop = floorTopAt(x, y - 1, z);
-                canLand = !Double.isNaN(floorTop)
-                    && !(avoidLiquids.get() && isLiquid(x, y, z))
-                    && !isLandingSpotBlocked(x, z, (y - 1) + floorTop);
-            }
-
-            if (canLand && y - runBottom + 1 >= minHeight.get()) {
-                return (runBottom - 1) + floorTop;
-            }
+        for (int floorY = lowestFloorY; floorY <= highestFloorY; floorY++) {
+            double landingY = landingYAt(x, floorY, z, area);
+            if (Double.isNaN(landingY)) continue;
+            if (landingY < startY) continue;
+            if (isValidLanding(landingY, area)) return landingY;
         }
 
         return Double.NaN;
     }
 
-    // Returns the height of the top of a landable block (relative to its block Y), or NaN if the block is not landable
-    private double floorTopAt(int x, int floorY, int z) {
-        if (floorY < mc.level.getMinY()) return Double.NaN;
+    private record LandingArea(Entity self, double x, double z, double halfWidth, double height) {}
+
+    private LandingArea createLandingArea(int blockX, int blockZ) {
+        Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
+        Entity self = vehicle != null ? vehicle : mc.player;
+        AABB box = self.getBoundingBox();
+
+        return new LandingArea(
+            self,
+            center.get() ? blockX + 0.5 : self.getX(),
+            center.get() ? blockZ + 0.5 : self.getZ(),
+            box.getXsize() / 2.0,
+            Math.max(box.getYsize(), minHeight.get())
+        );
+    }
+
+    // Returns the height of the top of a landable floor that supports our footprint, or NaN if the block is not landable
+    private double landingYAt(int x, int floorY, int z, LandingArea area) {
+        if (floorY < mc.level.getMinY() || floorY > mc.level.getMaxY()) return Double.NaN;
 
         mutablePos.set(x, floorY, z);
         BlockState floorState = mc.level.getBlockState(mutablePos);
         VoxelShape floorShape = floorState.getCollisionShape(mc.level, mutablePos);
         if (floorShape.isEmpty()) return Double.NaN;
 
-        // Fences and walls have collision above a full block, don't land inside them
+        // Fences, walls and anything taller than a full block can't be landed on
         double floorTop = floorShape.max(Direction.Axis.Y);
-        return floorTop <= 1.0 ? floorTop : Double.NaN;
+        if (floorTop <= 0.0 || floorTop > 1.0) return Double.NaN;
+
+        // The floor has to actually be under our footprint (a ladder on a wall is not a floor)
+        AABB supportSlice = new AABB(
+            area.x() - area.halfWidth() - x, floorTop - 1.0E-4, area.z() - area.halfWidth() - z,
+            area.x() + area.halfWidth() - x, floorTop, area.z() + area.halfWidth() - z
+        );
+        if (!Shapes.joinIsNotEmpty(floorShape, Shapes.create(supportSlice), BooleanOp.AND)) return Double.NaN;
+
+        return floorY + floorTop;
     }
 
-    // Checks if the spot we would land in is blocked by blocks (our bounding box doesn't fit) or by entities the server treats as solid
-    private boolean isLandingSpotBlocked(int x, int z, double landingY) {
-        Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
-        Entity self = vehicle != null ? vehicle : mc.player;
+    // Checks if the spot we would land in is free of collisions, entities, and hazards.
+    // Passable blocks like vines, signs, water, ladders, and open doors only block us if they touch our bounding box.
+    private boolean isValidLanding(double landingY, LandingArea area) {
+        AABB landingBox = new AABB(
+            area.x() - area.halfWidth(), landingY, area.z() - area.halfWidth(),
+            area.x() + area.halfWidth(), landingY + area.height(), area.z() + area.halfWidth()
+        );
 
-        AABB box = self.getBoundingBox();
-        double halfWidth = box.getXsize() / 2.0;
-        double height = Math.max(box.getYsize(), 1.8);
-        double px = center.get() ? x + 0.5 : self.getX();
-        double pz = center.get() ? z + 0.5 : self.getZ();
+        if (!mc.level.noCollision(area.self(), landingBox)) return false;
 
-        AABB landingBox = new AABB(px - halfWidth, landingY, pz - halfWidth, px + halfWidth, landingY + height, pz + halfWidth);
+        // Skip if an entity is in the way (the server rejects moving into entities)
+        if (!mc.level.getEntities(area.self(), landingBox.deflate(1.0E-6), e -> e.isPushable() && e.canBeCollidedWith(area.self())).isEmpty()) {
+            return false;
+        }
 
-        if (!mc.level.noCollision(self, landingBox)) return true;
+        return !avoidHazards.get() || !hasHazard(landingBox);
+    }
 
-        return !mc.level.getEntities(self, landingBox.deflate(1.0E-6), e -> e.isPushable() && e.canBeCollidedWith(self)).isEmpty();
+    // Checks the blocks the player would occupy plus the floor block for lava and blocks that damage the player
+    private boolean hasHazard(AABB box) {
+        int minX = Mth.floor(box.minX);
+        int maxX = Math.max(minX, Mth.floor(box.maxX - 1.0E-4));
+        int minZ = Mth.floor(box.minZ);
+        int maxZ = Math.max(minZ, Mth.floor(box.maxZ - 1.0E-4));
+        int minY = Math.max(mc.level.getMinY(), Mth.floor(box.minY - 1.0E-4));
+        int maxY = Math.min(mc.level.getMaxY(), Math.max(minY, Mth.floor(box.maxY - 1.0E-4)));
+
+        for (int y = minY; y <= maxY; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    mutablePos.set(x, y, z);
+                    if (isHazardous(mc.level.getBlockState(mutablePos))) return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private boolean isHazardous(BlockState state) {
+        if (state.getFluidState().is(FluidTags.LAVA)) return true;
+
+        var block = state.getBlock();
+        if (block instanceof BaseFireBlock) return true;
+        if (block instanceof CampfireBlock) return state.getValue(CampfireBlock.LIT);
+        if (block instanceof LavaCauldronBlock) return true;
+        if (block instanceof MagmaBlock) return true;
+        if (block instanceof CactusBlock) return true;
+        if (block instanceof SweetBerryBushBlock) return true;
+        if (block instanceof WitherRoseBlock) return true;
+        if (block instanceof SpeleothemBlock) return true;
+        if (block instanceof PowderSnowBlock) return true;
+
+        return false;
     }
 
     // CraftBukkit-family servers (Paper, Spigot, Purpur, ...) allow the 10-blocks-per-packet trick, vanilla servers don't
@@ -631,19 +665,5 @@ public class dclip extends Module {
         return brand.contains("paper") || brand.contains("purpur") || brand.contains("spigot") || brand.contains("bukkit")
             || brand.contains("pufferfish") || brand.contains("tuinity") || brand.contains("folia") || brand.contains("mohist")
             || brand.contains("arclight") || brand.contains("banner") || brand.contains("leaves") || brand.contains("gale");
-    }
-
-    private boolean isOpen(BlockPos pos) {
-        return mc.level.getBlockState(pos).getCollisionShape(mc.level, pos).isEmpty();
-    }
-
-    private boolean isLiquid(int x, int y, int z) {
-        // Check the two blocks the player would occupy when standing at the landing spot
-        for (int i = 0; i < 2; i++) {
-            mutablePos.set(x, y + i, z);
-            if (!mc.level.getBlockState(mutablePos).getFluidState().isEmpty()) return true;
-        }
-
-        return false;
     }
 }
