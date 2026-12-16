@@ -16,10 +16,10 @@ public class dclipaddon extends MeteorAddon {
     public void onInitialize() {
         LOG.info("initializing dclip");
 
-        // Module
+        // module
         Modules.get().add(new dclip());
 
-        // Commands
+        // commands
         Commands.add(new dclipcommand());
         Commands.add(new uclipcommand());
     }

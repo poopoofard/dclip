@@ -26,11 +26,11 @@ repositories {
 }
 
 dependencies {
-    // Fabric
+    // fabric
     minecraft(libs.minecraft)
     implementation(libs.fabric.loader)
 
-    // Meteor
+    // meteor
     implementation(libs.meteor.client)
 }
 

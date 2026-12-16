@@ -39,13 +39,13 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 import java.util.Locale;
 
 public class dclip extends Module {
-    // Up to this distance a single jump works on both vanilla and CraftBukkit-family servers.
-    // Vanilla allows at most 5 move packets per tick, which gives 10 * sqrt(5) = ~22.3 blocks.
+    // up to this distance a single jump works on both vanilla and craftbukkit-family servers.
+    // vanilla allows at most 5 move packets per tick, which gives 10 * sqrt(5) = ~22.3 blocks.
     private static final double MAX_UNIVERSAL_JUMP = 22.0;
-    // Each step of a multi-tick clip uses 5 move packets and stays inside the vanilla limit (10 * sqrt(5) blocks)
+    // each step of a multi-tick clip uses 5 move packets and stays inside the vanilla limit (10 * sqrt(5) blocks)
     private static final int STEP_PACKETS = 5;
     private static final double STEP_DISTANCE = 22.0;
-    // 20 move packets per tick on CraftBukkit-family servers = 200 blocks
+    // 20 move packets per tick on craftbukkit-family servers = 200 blocks
     private static final int MAX_PACKETS = 20;
 
     private static final int RESULT_TIMEOUT_TICKS = 20;
@@ -113,7 +113,7 @@ public class dclip extends Module {
 
     private final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
 
-    // Main thread state
+    // main thread state
     private boolean pending;
     private boolean pendingUp;
     private int pendingDelay;
@@ -125,14 +125,14 @@ public class dclip extends Module {
     private Boolean forceStepping;
     private double lastLandingY = Double.NaN;
 
-    // Multi-tick stepping state
+    // multi-tick stepping state
     private boolean stepping;
     private double stepTargetY;
     private double stepX;
     private double stepZ;
     private double stepTotalDistance;
 
-    // Ground fallback state
+    // ground fallback state
     private double groundTargetY;
     private double groundX;
     private double groundY;
@@ -140,7 +140,7 @@ public class dclip extends Module {
     private int groundTicks;
     private int groundDelayTicks;
 
-    // Shared with the network thread
+    // shared with the network thread
     private volatile boolean awaitingResult;
     private volatile boolean setbackDetected;
     private volatile boolean groundClipping;
@@ -154,7 +154,7 @@ public class dclip extends Module {
     public dclip() {
         super(Categories.Movement, "dclip", "vclips you down through the floor to the next cave or open space below. commands: .dclip (down), .uclip (up).");
 
-        // Stays subscribed even while the module is disabled so the commands can queue a clip
+        // stays subscribed even while the module is disabled so the commands can queue a clip
         MeteorClient.EVENT_BUS.subscribe(scheduler);
     }
 
@@ -164,7 +164,7 @@ public class dclip extends Module {
     }
 
     /**
-     * Queues a clip for the start of the next client tick.
+     * queues a clip for the start of the next client tick.
      *
      * @param up true to clip up, false to clip down
      */
@@ -183,15 +183,15 @@ public class dclip extends Module {
     private final class Scheduler {
         @EventHandler
         private void onTick(TickEvent.Pre event) {
-            // Safety net in case the previous tick's ClientTickEnd was never sent (e.g. singleplayer pause)
+            // safety net in case the previous tick's clienttickend was never sent (e.g. singleplayer pause)
             suppressOwnPositionPackets = false;
 
-            // Handle a rejection the server sent in response to the clip
+            // handle a rejection the server sent in response to the clip
             if (setbackDetected) {
                 setbackDetected = false;
 
                 if (groundClipping) {
-                    // Server set us back; wait for the client to apply the teleport, then keep forcing down
+                    // server set us back; wait for the client to apply the teleport, then keep forcing down
                     awaitingResult = false;
                     if (hasSetbackPosition) {
                         groundX = setbackX;
@@ -275,8 +275,8 @@ public class dclip extends Module {
                 return;
             }
 
-            // 26.3+ servers kick if a second packet with a position arrives before ClientTickEnd.
-            // Our own clip packet was already sent before this flag was set, so cancel the client's own position packets for the rest of this tick.
+            // 26.3+ servers kick if a second packet with a position arrives before clienttickend.
+            // our own clip packet was already sent before this flag was set, so cancel the client's own position packets for the rest of this tick.
             if (event.packet instanceof ServerboundMovePlayerPacket packet && packet.hasPosition()) {
                 event.cancel();
             }
@@ -287,7 +287,7 @@ public class dclip extends Module {
             if (!awaitingResult && !groundClipping) return;
             if (!(event.packet instanceof ClientboundPlayerPositionPacket packet)) return;
 
-            // The server teleported us back, so the clip was rejected
+            // the server teleported us back, so the clip was rejected
             Vec3 position = packet.change().position();
             setbackX = position.x;
             setbackY = position.y;
@@ -309,7 +309,7 @@ public class dclip extends Module {
         }
     }
 
-    // Performs the scan and starts the clip. Returns true if a clip was started.
+    // performs the scan and starts the clip. returns true if a clip was started.
     private boolean performClip(boolean up) {
         if (mc.player == null || mc.level == null) return false;
 
@@ -341,7 +341,7 @@ public class dclip extends Module {
         lastUp = up;
         lastUsedStepping = false;
 
-        // Pure vertical clips can be split into multiple ticks of at most 22 blocks, which every server allows
+        // pure vertical clips can be split into multiple ticks of at most 22 blocks, which every server allows
         boolean canStep = vehicle == null && targetX == startX && targetZ == startZ && distance > MAX_UNIVERSAL_JUMP;
         boolean useStepping = canStep && (forceStepping != null ? forceStepping : !isCraftBukkitServer());
         forceStepping = null;
@@ -364,7 +364,7 @@ public class dclip extends Module {
         return true;
     }
 
-    // Performs one tick of a multi-tick clip. Each step uses the vanilla limit of 5 move packets per tick (~22 blocks).
+    // performs one tick of a multi-tick clip. each step uses the vanilla limit of 5 move packets per tick (~22 blocks).
     private void step() {
         if (mc.player == null || mc.level == null) {
             stepping = false;
@@ -394,7 +394,7 @@ public class dclip extends Module {
         }
     }
 
-    // Called when the server refuses a downward clip: forces the player down through the ground in smaller teleports until the target is reached
+    // called when the server refuses a downward clip: forces the player down through the ground in smaller teleports until the target is reached
     private void startGroundClipping() {
         if (Double.isNaN(lastLandingY)) {
             error("Server rejected the clip and set you back. Your server may not allow clipping this far.");
@@ -423,7 +423,7 @@ public class dclip extends Module {
         warning("Server rejected the clip, forcing through the ground in %d block steps...", groundStep.get());
     }
 
-    // One tick of the ground fallback. Setbacks do not stop it; it keeps pushing down from wherever the server puts us.
+    // one tick of the ground fallback. setbacks do not stop it; it keeps pushing down from wherever the server puts us.
     private void groundTick() {
         if (mc.player == null || mc.level == null) {
             groundClipping = false;
@@ -450,7 +450,7 @@ public class dclip extends Module {
             return;
         }
 
-        // Wait a bit after the final step so a rejection can still be detected
+        // wait a bit after the final step so a rejection can still be detected
         if (awaitingResult) {
             if (--resultTicks <= 0) {
                 awaitingResult = false;
@@ -481,7 +481,7 @@ public class dclip extends Module {
 
     private void vclipTo(double targetX, double targetY, double targetZ, Entity vehicle) {
         if (vehicle != null) {
-            // Vehicle version
+            // vehicle version
             int packetsRequired = packetsRequired(targetX - vehicle.getX(), targetY - vehicle.getY(), targetZ - vehicle.getZ());
 
             for (int packetNumber = 0; packetNumber < (packetsRequired - 1); packetNumber++) {
@@ -491,7 +491,7 @@ public class dclip extends Module {
             vehicle.setPos(targetX, targetY, targetZ);
             mc.player.connection.send(ServerboundMoveVehiclePacket.fromEntity(vehicle));
         } else {
-            // Player version
+            // player version
             int packetsRequired = packetsRequired(targetX - mc.player.getX(), targetY - mc.player.getY(), targetZ - mc.player.getZ());
 
             for (int packetNumber = 0; packetNumber < (packetsRequired - 1); packetNumber++) {
@@ -505,26 +505,26 @@ public class dclip extends Module {
         }
     }
 
-    // Picks the number of move packets that the distance needs on vanilla and CraftBukkit-family (Paper, Spigot, Purpur, ...) servers.
-    // CraftBukkit-family allows 10 blocks per move packet sent in a tick (up to 20 packets = 200 blocks).
-    // Vanilla allows at most 5 move packets per tick and 10 * sqrt(packets) blocks (so a single jump is limited to ~22.3 blocks).
+    // picks the number of move packets that the distance needs on vanilla and craftbukkit-family (paper, spigot, purpur, ...) servers.
+    // craftbukkit-family allows 10 blocks per move packet sent in a tick (up to 20 packets = 200 blocks).
+    // vanilla allows at most 5 move packets per tick and 10 * sqrt(packets) blocks (so a single jump is limited to ~22.3 blocks).
     private static int packetsRequired(double dx, double dy, double dz) {
         double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
 
         if (distance <= 10.0) return 1;
 
         if (distance <= MAX_UNIVERSAL_JUMP) {
-            // Satisfies vanilla (100 * packets) and CraftBukkit-family ((10 * packets)^2)
+            // satisfies vanilla (100 * packets) and craftbukkit-family ((10 * packets)^2)
             return Math.min(5, (int) Math.ceil(distance * distance / 100.0));
         }
 
         int packets = (int) Math.ceil(distance / 10.0);
 
-        // Above 200 blocks this wouldn't work on CraftBukkit-family servers anyway, so just send a single packet
+        // above 200 blocks this wouldn't work on craftbukkit-family servers anyway, so just send a single packet
         return packets > MAX_PACKETS ? 1 : packets;
     }
 
-    // Looks for the lowest open space below the player that has a solid floor
+    // looks for the lowest open space below the player that has a solid floor
     private double findSpaceBelow(int x, int z) {
         int feetBlockY = Mth.floor(mc.player.getY());
         int highestFloorY = feetBlockY - 1 - minHeight.get();
@@ -532,6 +532,9 @@ public class dclip extends Module {
         LandingArea area = createLandingArea(x, z);
 
         for (int floorY = highestFloorY; floorY >= lowestFloorY; floorY--) {
+            // a full block in the clearance space can never fit us, skip early
+            if (hasFullCollision(x, floorY + 1, z) || hasFullCollision(x, floorY + 2, z)) continue;
+
             double landingY = landingYAt(x, floorY, z, area);
             if (Double.isNaN(landingY)) continue;
             if (isValidLanding(landingY, area)) return landingY;
@@ -540,16 +543,19 @@ public class dclip extends Module {
         return Double.NaN;
     }
 
-    // Looks for the lowest open space above the player that has a solid block below it to stand on
+    // looks for the lowest open space above the player that has a solid block below it to stand on
     private double findSpaceAbove(int x, int z) {
         int feetBlockY = Mth.floor(mc.player.getY());
-        int startY = feetBlockY + 2; // First block above the player's body
+        int startY = feetBlockY + 2; // first block above the player's body
         int highestY = Math.min(mc.level.getMaxY(), startY + maxDistance.get());
         int lowestFloorY = feetBlockY + 1;
         int highestFloorY = highestY - minHeight.get();
         LandingArea area = createLandingArea(x, z);
 
         for (int floorY = lowestFloorY; floorY <= highestFloorY; floorY++) {
+            // a full block in the clearance space can never fit us, skip early
+            if (hasFullCollision(x, floorY + 1, z) || hasFullCollision(x, floorY + 2, z)) continue;
+
             double landingY = landingYAt(x, floorY, z, area);
             if (Double.isNaN(landingY)) continue;
             if (landingY < startY) continue;
@@ -559,47 +565,70 @@ public class dclip extends Module {
         return Double.NaN;
     }
 
-    private record LandingArea(Entity self, double x, double z, double halfWidth, double height) {}
+    private record LandingArea(Entity self, double x, double z, double halfWidth, double height,
+                               double localMinX, double localMaxX, double localMinZ, double localMaxZ) {}
 
     private LandingArea createLandingArea(int blockX, int blockZ) {
         Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
         Entity self = vehicle != null ? vehicle : mc.player;
         AABB box = self.getBoundingBox();
+        double halfWidth = box.getXsize() / 2.0;
+        double px = center.get() ? blockX + 0.5 : self.getX();
+        double pz = center.get() ? blockZ + 0.5 : self.getZ();
 
         return new LandingArea(
             self,
-            center.get() ? blockX + 0.5 : self.getX(),
-            center.get() ? blockZ + 0.5 : self.getZ(),
-            box.getXsize() / 2.0,
-            Math.max(box.getYsize(), minHeight.get())
+            px,
+            pz,
+            halfWidth,
+            Math.max(box.getYsize(), minHeight.get()),
+            px - halfWidth - blockX,
+            px + halfWidth - blockX,
+            pz - halfWidth - blockZ,
+            pz + halfWidth - blockZ
         );
     }
 
-    // Returns the height of the top of a landable floor that supports our footprint, or NaN if the block is not landable
+    // fast check for a full cube that would definitely block the landing clearance
+    private boolean hasFullCollision(int x, int y, int z) {
+        if (y < mc.level.getMinY() || y > mc.level.getMaxY()) return false;
+
+        mutablePos.set(x, y, z);
+        BlockState state = mc.level.getBlockState(mutablePos);
+        return state.isCollisionShapeFullBlock(mc.level, mutablePos);
+    }
+
+    // returns the height of the top of a landable floor that supports our footprint, or nan if the block is not landable
     private double landingYAt(int x, int floorY, int z, LandingArea area) {
         if (floorY < mc.level.getMinY() || floorY > mc.level.getMaxY()) return Double.NaN;
 
         mutablePos.set(x, floorY, z);
         BlockState floorState = mc.level.getBlockState(mutablePos);
+        if (floorState.isAir()) return Double.NaN;
+
         VoxelShape floorShape = floorState.getCollisionShape(mc.level, mutablePos);
         if (floorShape.isEmpty()) return Double.NaN;
 
-        // Fences, walls and anything taller than a full block can't be landed on
+        // fences, walls and anything taller than a full block can't be landed on
         double floorTop = floorShape.max(Direction.Axis.Y);
         if (floorTop <= 0.0 || floorTop > 1.0) return Double.NaN;
 
-        // The floor has to actually be under our footprint (a ladder on a wall is not a floor)
+        // the floor has to actually be under our footprint (a ladder on a wall is not a floor)
+        AABB bounds = floorShape.bounds();
+        if (area.localMaxX() <= bounds.minX || area.localMinX() >= bounds.maxX
+            || area.localMaxZ() <= bounds.minZ || area.localMinZ() >= bounds.maxZ) return Double.NaN;
+
         AABB supportSlice = new AABB(
-            area.x() - area.halfWidth() - x, floorTop - 1.0E-4, area.z() - area.halfWidth() - z,
-            area.x() + area.halfWidth() - x, floorTop, area.z() + area.halfWidth() - z
+            area.localMinX(), floorTop - 1.0E-4, area.localMinZ(),
+            area.localMaxX(), floorTop, area.localMaxZ()
         );
         if (!Shapes.joinIsNotEmpty(floorShape, Shapes.create(supportSlice), BooleanOp.AND)) return Double.NaN;
 
         return floorY + floorTop;
     }
 
-    // Checks if the spot we would land in is free of collisions, entities, and hazards.
-    // Passable blocks like vines, signs, water, ladders, and open doors only block us if they touch our bounding box.
+    // checks if the spot we would land in is free of collisions, entities, and hazards.
+    // passable blocks like vines, signs, water, ladders, and open doors only block us if they touch our bounding box.
     private boolean isValidLanding(double landingY, LandingArea area) {
         AABB landingBox = new AABB(
             area.x() - area.halfWidth(), landingY, area.z() - area.halfWidth(),
@@ -608,7 +637,7 @@ public class dclip extends Module {
 
         if (!mc.level.noCollision(area.self(), landingBox)) return false;
 
-        // Skip if an entity is in the way (the server rejects moving into entities)
+        // skip if an entity is in the way (the server rejects moving into entities)
         if (!mc.level.getEntities(area.self(), landingBox.deflate(1.0E-6), e -> e.isPushable() && e.canBeCollidedWith(area.self())).isEmpty()) {
             return false;
         }
@@ -616,7 +645,7 @@ public class dclip extends Module {
         return !avoidHazards.get() || !hasHazard(landingBox);
     }
 
-    // Checks the blocks the player would occupy plus the floor block for lava and blocks that damage the player
+    // checks the blocks the player would occupy plus the floor block for lava and blocks that damage the player
     private boolean hasHazard(AABB box) {
         int minX = Mth.floor(box.minX);
         int maxX = Math.max(minX, Mth.floor(box.maxX - 1.0E-4));
@@ -654,7 +683,7 @@ public class dclip extends Module {
         return false;
     }
 
-    // CraftBukkit-family servers (Paper, Spigot, Purpur, ...) allow the 10-blocks-per-packet trick, vanilla servers don't
+    // craftbukkit-family servers (paper, spigot, purpur, ...) allow the 10-blocks-per-packet trick, vanilla servers don't
     private boolean isCraftBukkitServer() {
         if (mc.getConnection() == null) return false;
 
