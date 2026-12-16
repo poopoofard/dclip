@@ -532,6 +532,9 @@ public class dclip extends Module {
         LandingArea area = createLandingArea(x, z);
 
         for (int floorY = highestFloorY; floorY >= lowestFloorY; floorY--) {
+            // A full block in the clearance space can never fit us, skip early
+            if (hasFullCollision(x, floorY + 1, z) || hasFullCollision(x, floorY + 2, z)) continue;
+
             double landingY = landingYAt(x, floorY, z, area);
             if (Double.isNaN(landingY)) continue;
             if (isValidLanding(landingY, area)) return landingY;
@@ -550,6 +553,9 @@ public class dclip extends Module {
         LandingArea area = createLandingArea(x, z);
 
         for (int floorY = lowestFloorY; floorY <= highestFloorY; floorY++) {
+            // A full block in the clearance space can never fit us, skip early
+            if (hasFullCollision(x, floorY + 1, z) || hasFullCollision(x, floorY + 2, z)) continue;
+
             double landingY = landingYAt(x, floorY, z, area);
             if (Double.isNaN(landingY)) continue;
             if (landingY < startY) continue;
@@ -559,20 +565,37 @@ public class dclip extends Module {
         return Double.NaN;
     }
 
-    private record LandingArea(Entity self, double x, double z, double halfWidth, double height) {}
+    private record LandingArea(Entity self, double x, double z, double halfWidth, double height,
+                               double localMinX, double localMaxX, double localMinZ, double localMaxZ) {}
 
     private LandingArea createLandingArea(int blockX, int blockZ) {
         Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
         Entity self = vehicle != null ? vehicle : mc.player;
         AABB box = self.getBoundingBox();
+        double halfWidth = box.getXsize() / 2.0;
+        double px = center.get() ? blockX + 0.5 : self.getX();
+        double pz = center.get() ? blockZ + 0.5 : self.getZ();
 
         return new LandingArea(
             self,
-            center.get() ? blockX + 0.5 : self.getX(),
-            center.get() ? blockZ + 0.5 : self.getZ(),
-            box.getXsize() / 2.0,
-            Math.max(box.getYsize(), minHeight.get())
+            px,
+            pz,
+            halfWidth,
+            Math.max(box.getYsize(), minHeight.get()),
+            px - halfWidth - blockX,
+            px + halfWidth - blockX,
+            pz - halfWidth - blockZ,
+            pz + halfWidth - blockZ
         );
+    }
+
+    // Fast check for a full cube that would definitely block the landing clearance
+    private boolean hasFullCollision(int x, int y, int z) {
+        if (y < mc.level.getMinY() || y > mc.level.getMaxY()) return false;
+
+        mutablePos.set(x, y, z);
+        BlockState state = mc.level.getBlockState(mutablePos);
+        return state.isCollisionShapeFullBlock(mc.level, mutablePos);
     }
 
     // Returns the height of the top of a landable floor that supports our footprint, or NaN if the block is not landable
@@ -581,6 +604,8 @@ public class dclip extends Module {
 
         mutablePos.set(x, floorY, z);
         BlockState floorState = mc.level.getBlockState(mutablePos);
+        if (floorState.isAir()) return Double.NaN;
+
         VoxelShape floorShape = floorState.getCollisionShape(mc.level, mutablePos);
         if (floorShape.isEmpty()) return Double.NaN;
 
@@ -589,9 +614,13 @@ public class dclip extends Module {
         if (floorTop <= 0.0 || floorTop > 1.0) return Double.NaN;
 
         // The floor has to actually be under our footprint (a ladder on a wall is not a floor)
+        AABB bounds = floorShape.bounds();
+        if (area.localMaxX() <= bounds.minX || area.localMinX() >= bounds.maxX
+            || area.localMaxZ() <= bounds.minZ || area.localMinZ() >= bounds.maxZ) return Double.NaN;
+
         AABB supportSlice = new AABB(
-            area.x() - area.halfWidth() - x, floorTop - 1.0E-4, area.z() - area.halfWidth() - z,
-            area.x() + area.halfWidth() - x, floorTop, area.z() + area.halfWidth() - z
+            area.localMinX(), floorTop - 1.0E-4, area.localMinZ(),
+            area.localMaxX(), floorTop, area.localMaxZ()
         );
         if (!Shapes.joinIsNotEmpty(floorShape, Shapes.create(supportSlice), BooleanOp.AND)) return Double.NaN;
 
