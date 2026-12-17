@@ -50,7 +50,6 @@ public class dclip extends Module {
 
     private static final int RESULT_TIMEOUT_TICKS = 20;
     private static final int RETRY_DELAY_TICKS = 2;
-    private static final int GROUND_CLIP_TIMEOUT_TICKS = 100;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
@@ -95,22 +94,6 @@ public class dclip extends Module {
         .build()
     );
 
-    private final Setting<Boolean> groundFallback = sgGeneral.add(new BoolSetting.Builder()
-        .name("ground-fallback")
-        .description("If the server refuses a downward clip, keeps forcing you down through the ground in smaller teleports until you reach the target. You may take some damage.")
-        .defaultValue(true)
-        .build()
-    );
-
-    private final Setting<Integer> groundStep = sgGeneral.add(new IntSetting.Builder()
-        .name("ground-step")
-        .description("How many blocks each ground fallback teleport moves down.")
-        .defaultValue(30)
-        .range(1, 100)
-        .sliderRange(5, 60)
-        .build()
-    );
-
     private final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
 
     // Main thread state
@@ -123,7 +106,7 @@ public class dclip extends Module {
     private boolean lastUp;
     private boolean lastUsedStepping;
     private Boolean forceStepping;
-    private double lastLandingY = Double.NaN;
+    private Boolean craftBukkitServer;
 
     // Multi-tick stepping state
     private boolean stepping;
@@ -132,22 +115,9 @@ public class dclip extends Module {
     private double stepZ;
     private double stepTotalDistance;
 
-    // Ground fallback state
-    private double groundTargetY;
-    private double groundX;
-    private double groundY;
-    private double groundZ;
-    private int groundTicks;
-    private int groundDelayTicks;
-
     // Shared with the network thread
     private volatile boolean awaitingResult;
     private volatile boolean setbackDetected;
-    private volatile boolean groundClipping;
-    private volatile double setbackX;
-    private volatile double setbackY;
-    private volatile double setbackZ;
-    private volatile boolean hasSetbackPosition;
 
     private final Scheduler scheduler = new Scheduler();
 
@@ -174,8 +144,6 @@ public class dclip extends Module {
         pendingDelay = 0;
         awaitingResult = false;
         setbackDetected = false;
-        groundClipping = false;
-        hasSetbackPosition = false;
         retriesLeft = retries.get();
         forceStepping = null;
     }
@@ -190,16 +158,7 @@ public class dclip extends Module {
             if (setbackDetected) {
                 setbackDetected = false;
 
-                if (groundClipping) {
-                    // Server set us back; wait for the client to apply the teleport, then keep forcing down
-                    awaitingResult = false;
-                    if (hasSetbackPosition) {
-                        groundX = setbackX;
-                        groundY = setbackY;
-                        groundZ = setbackZ;
-                    }
-                    groundDelayTicks = RETRY_DELAY_TICKS;
-                } else if (awaitingResult) {
+                if (awaitingResult) {
                     awaitingResult = false;
                     stepping = false;
 
@@ -210,23 +169,10 @@ public class dclip extends Module {
                         pendingUp = lastUp;
                         pendingDelay = RETRY_DELAY_TICKS;
                         forceStepping = !lastUsedStepping;
-                    } else if (groundFallback.get() && !lastUp) {
-                        startGroundClipping();
                     } else {
                         error("Server rejected the clip and set you back. Your server may not allow clipping this far.");
                     }
                 }
-            }
-
-            if (groundClipping) {
-                if (mc.player == null || mc.level == null) {
-                    groundClipping = false;
-                    awaitingResult = false;
-                    return;
-                }
-
-                groundTick();
-                return;
             }
 
             if (awaitingResult && !stepping && --resultTicks <= 0) {
@@ -284,15 +230,10 @@ public class dclip extends Module {
 
         @EventHandler
         private void onReceive(PacketEvent.Receive event) {
-            if (!awaitingResult && !groundClipping) return;
-            if (!(event.packet instanceof ClientboundPlayerPositionPacket packet)) return;
+            if (!awaitingResult) return;
+            if (!(event.packet instanceof ClientboundPlayerPositionPacket)) return;
 
             // The server teleported us back, so the clip was rejected
-            Vec3 position = packet.change().position();
-            setbackX = position.x;
-            setbackY = position.y;
-            setbackZ = position.z;
-            hasSetbackPosition = true;
             setbackDetected = true;
         }
 
@@ -302,10 +243,8 @@ public class dclip extends Module {
             stepping = false;
             awaitingResult = false;
             setbackDetected = false;
-            groundClipping = false;
-            groundDelayTicks = 0;
-            hasSetbackPosition = false;
             suppressOwnPositionPackets = false;
+            craftBukkitServer = null;
         }
     }
 
@@ -321,14 +260,12 @@ public class dclip extends Module {
             return false;
         }
 
-        double landingY = up ? findSpaceAbove(x, z) : findSpaceBelow(x, z);
+        double landingY = findLandingSpace(x, z, up);
 
         if (Double.isNaN(landingY)) {
             error("No cave or open space found within %d blocks %s you.", maxDistance.get(), up ? "above" : "below");
             return false;
         }
-
-        lastLandingY = landingY;
 
         Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
         double startX = vehicle != null ? vehicle.getX() : mc.player.getX();
@@ -394,91 +331,6 @@ public class dclip extends Module {
         }
     }
 
-    // Called when the server refuses a downward clip: forces the player down through the ground in smaller teleports until the target is reached
-    private void startGroundClipping() {
-        if (Double.isNaN(lastLandingY)) {
-            error("Server rejected the clip and set you back. Your server may not allow clipping this far.");
-            return;
-        }
-
-        Entity vehicle = mc.player != null && mc.player.isPassenger() ? mc.player.getVehicle() : null;
-        Entity self = vehicle != null ? vehicle : mc.player;
-
-        groundClipping = true;
-        groundTargetY = lastLandingY;
-        if (vehicle == null && hasSetbackPosition) {
-            groundX = setbackX;
-            groundY = setbackY;
-            groundZ = setbackZ;
-        } else if (self != null) {
-            groundX = self.getX();
-            groundY = self.getY();
-            groundZ = self.getZ();
-        }
-        groundTicks = 0;
-        groundDelayTicks = RETRY_DELAY_TICKS;
-        awaitingResult = false;
-        pending = false;
-        stepping = false;
-        warning("Server rejected the clip, forcing through the ground in %d block steps...", groundStep.get());
-    }
-
-    // One tick of the ground fallback. Setbacks do not stop it; it keeps pushing down from wherever the server puts us.
-    private void groundTick() {
-        if (mc.player == null || mc.level == null) {
-            groundClipping = false;
-            awaitingResult = false;
-            return;
-        }
-
-        if (groundTicks++ >= GROUND_CLIP_TIMEOUT_TICKS) {
-            groundClipping = false;
-            awaitingResult = false;
-            error("Server kept rejecting the ground clip. Giving up.");
-            return;
-        }
-
-        if (groundDelayTicks > 0) {
-            groundDelayTicks--;
-            return;
-        }
-
-        if (!mc.player.isAlive()) {
-            groundClipping = false;
-            awaitingResult = false;
-            error("You died while forcing through the ground.");
-            return;
-        }
-
-        // Wait a bit after the final step so a rejection can still be detected
-        if (awaitingResult) {
-            if (--resultTicks <= 0) {
-                awaitingResult = false;
-                groundClipping = false;
-                info("Forced through the ground to Y (highlight)%d(default).", Mth.floor(groundTargetY));
-            }
-            return;
-        }
-
-        Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
-
-        if (groundY <= groundTargetY + 1.0E-3) {
-            awaitingResult = true;
-            resultTicks = RESULT_TIMEOUT_TICKS;
-            return;
-        }
-
-        double stepY = Math.max(groundTargetY, groundY - groundStep.get());
-        vclipTo(groundX, stepY, groundZ, vehicle);
-        suppressOwnPositionPackets = true;
-        groundY = stepY;
-
-        if (stepY <= groundTargetY + 1.0E-3) {
-            awaitingResult = true;
-            resultTicks = RESULT_TIMEOUT_TICKS;
-        }
-    }
-
     private void vclipTo(double targetX, double targetY, double targetZ, Entity vehicle) {
         if (vehicle != null) {
             // Vehicle version
@@ -524,42 +376,53 @@ public class dclip extends Module {
         return packets > MAX_PACKETS ? 1 : packets;
     }
 
-    // Looks for the lowest open space below the player that has a solid floor
-    private double findSpaceBelow(int x, int z) {
+    // Scans for the closest open space with a solid floor below (or above) the player.
+    // Block states are fetched once per y level and reused for the clearance checks of neighboring floors.
+    private double findLandingSpace(int x, int z, boolean up) {
         int feetBlockY = Mth.floor(mc.player.getY());
-        int highestFloorY = feetBlockY - 1 - minHeight.get();
-        int lowestFloorY = Math.max(mc.level.getMinY(), feetBlockY - 2 - maxDistance.get());
-        LandingArea area = createLandingArea(x, z);
+        int minH = minHeight.get();
+        int maxD = maxDistance.get();
+        int startFloorY;
+        int endFloorY;
+        int direction;
+        int startY = feetBlockY + 2; // First block above the player's body
 
-        for (int floorY = highestFloorY; floorY >= lowestFloorY; floorY--) {
-            // A full block in the clearance space can never fit us, skip early
-            if (hasFullCollision(x, floorY + 1, z) || hasFullCollision(x, floorY + 2, z)) continue;
-
-            double landingY = landingYAt(x, floorY, z, area);
-            if (Double.isNaN(landingY)) continue;
-            if (isValidLanding(landingY, area)) return landingY;
+        if (up) {
+            startFloorY = feetBlockY + 1;
+            endFloorY = Math.min(mc.level.getMaxY(), startY + maxD) - minH;
+            direction = 1;
+        } else {
+            startFloorY = feetBlockY - 1 - minH;
+            endFloorY = Math.max(mc.level.getMinY(), feetBlockY - 2 - maxD);
+            direction = -1;
         }
 
-        return Double.NaN;
-    }
+        if (direction > 0 ? startFloorY > endFloorY : startFloorY < endFloorY) return Double.NaN;
 
-    // Looks for the lowest open space above the player that has a solid block below it to stand on
-    private double findSpaceAbove(int x, int z) {
-        int feetBlockY = Mth.floor(mc.player.getY());
-        int startY = feetBlockY + 2; // First block above the player's body
-        int highestY = Math.min(mc.level.getMaxY(), startY + maxDistance.get());
-        int lowestFloorY = feetBlockY + 1;
-        int highestFloorY = highestY - minHeight.get();
         LandingArea area = createLandingArea(x, z);
+        BlockState above1 = stateAt(x, startFloorY + 1, z);
+        BlockState above2 = stateAt(x, startFloorY + 2, z);
 
-        for (int floorY = lowestFloorY; floorY <= highestFloorY; floorY++) {
+        for (int floorY = startFloorY; ; floorY += direction) {
+            BlockState floorState = stateAt(x, floorY, z);
+
             // A full block in the clearance space can never fit us, skip early
-            if (hasFullCollision(x, floorY + 1, z) || hasFullCollision(x, floorY + 2, z)) continue;
+            if (!isFullCollision(above1, x, floorY + 1, z) && !isFullCollision(above2, x, floorY + 2, z)) {
+                double landingY = landingYAt(x, floorY, z, floorState, area);
+                if (!Double.isNaN(landingY) && (!up || landingY >= startY) && isValidLanding(landingY, area)) {
+                    return landingY;
+                }
+            }
 
-            double landingY = landingYAt(x, floorY, z, area);
-            if (Double.isNaN(landingY)) continue;
-            if (landingY < startY) continue;
-            if (isValidLanding(landingY, area)) return landingY;
+            if (floorY == endFloorY) break;
+
+            if (up) {
+                above1 = above2;
+                above2 = stateAt(x, floorY + 3, z);
+            } else {
+                above2 = above1;
+                above1 = floorState;
+            }
         }
 
         return Double.NaN;
@@ -589,23 +452,27 @@ public class dclip extends Module {
         );
     }
 
-    // Fast check for a full cube that would definitely block the landing clearance
-    private boolean hasFullCollision(int x, int y, int z) {
-        if (y < mc.level.getMinY() || y > mc.level.getMaxY()) return false;
+    private BlockState stateAt(int x, int y, int z) {
+        if (y < mc.level.getMinY() || y > mc.level.getMaxY()) return null;
 
         mutablePos.set(x, y, z);
-        BlockState state = mc.level.getBlockState(mutablePos);
+        return mc.level.getBlockState(mutablePos);
+    }
+
+    // Fast check for a full cube that would definitely block the landing clearance
+    private boolean isFullCollision(BlockState state, int x, int y, int z) {
+        if (state == null) return false;
+
+        mutablePos.set(x, y, z);
         return state.isCollisionShapeFullBlock(mc.level, mutablePos);
     }
 
     // Returns the height of the top of a landable floor that supports our footprint, or NaN if the block is not landable
-    private double landingYAt(int x, int floorY, int z, LandingArea area) {
-        if (floorY < mc.level.getMinY() || floorY > mc.level.getMaxY()) return Double.NaN;
-
-        mutablePos.set(x, floorY, z);
-        BlockState floorState = mc.level.getBlockState(mutablePos);
+    private double landingYAt(int x, int floorY, int z, BlockState floorState, LandingArea area) {
+        if (floorState == null) return Double.NaN;
         if (floorState.isAir()) return Double.NaN;
 
+        mutablePos.set(x, floorY, z);
         VoxelShape floorShape = floorState.getCollisionShape(mc.level, mutablePos);
         if (floorShape.isEmpty()) return Double.NaN;
 
@@ -636,13 +503,10 @@ public class dclip extends Module {
         );
 
         if (!mc.level.noCollision(area.self(), landingBox)) return false;
+        if (avoidHazards.get() && hasHazard(landingBox)) return false;
 
         // Skip if an entity is in the way (the server rejects moving into entities)
-        if (!mc.level.getEntities(area.self(), landingBox.deflate(1.0E-6), e -> e.isPushable() && e.canBeCollidedWith(area.self())).isEmpty()) {
-            return false;
-        }
-
-        return !avoidHazards.get() || !hasHazard(landingBox);
+        return mc.level.getEntities(area.self(), landingBox.deflate(1.0E-6), e -> e.isPushable() && e.canBeCollidedWith(area.self())).isEmpty();
     }
 
     // Checks the blocks the player would occupy plus the floor block for lava and blocks that damage the player
@@ -658,7 +522,9 @@ public class dclip extends Module {
             for (int z = minZ; z <= maxZ; z++) {
                 for (int x = minX; x <= maxX; x++) {
                     mutablePos.set(x, y, z);
-                    if (isHazardous(mc.level.getBlockState(mutablePos))) return true;
+                    BlockState state = mc.level.getBlockState(mutablePos);
+                    if (state.isAir()) continue;
+                    if (isHazardous(state)) return true;
                 }
             }
         }
@@ -685,14 +551,18 @@ public class dclip extends Module {
 
     // CraftBukkit-family servers (Paper, Spigot, Purpur, ...) allow the 10-blocks-per-packet trick, vanilla servers don't
     private boolean isCraftBukkitServer() {
+        Boolean cached = craftBukkitServer;
+        if (cached != null) return cached;
         if (mc.getConnection() == null) return false;
 
         String brand = mc.getConnection().serverBrand();
         if (brand == null || brand.isEmpty()) return false;
 
         brand = brand.toLowerCase(Locale.ROOT);
-        return brand.contains("paper") || brand.contains("purpur") || brand.contains("spigot") || brand.contains("bukkit")
+        boolean result = brand.contains("paper") || brand.contains("purpur") || brand.contains("spigot") || brand.contains("bukkit")
             || brand.contains("pufferfish") || brand.contains("tuinity") || brand.contains("folia") || brand.contains("mohist")
             || brand.contains("arclight") || brand.contains("banner") || brand.contains("leaves") || brand.contains("gale");
+        craftBukkitServer = result;
+        return result;
     }
 }
