@@ -40,12 +40,15 @@ java {
     }
 }
 
+// Stable releases declare a range from the oldest supported version up to the next drop,
+// e.g. minecraft 26.4.1 with oldest-minecraft 26.3 gives ">=26.3 <26.5".
 fun toMinecraftCompat(version: String): String {
     val stable = Regex("""^(\d{2})\.([1-9]\d*)(?:\.(\d+))?$""")
 
     stable.matchEntire(version)?.let {
         val (year, drop, _) = it.destructured
-        return "~$year.$drop"
+        val oldest = libs.versions.oldest.minecraft.get()
+        return ">=$oldest <$year.${drop.toInt() + 1}"
     }
 
     val pre = Regex("""^(\d{2})\.([1-9]\d*)-pre[-.](\d+)$""")
