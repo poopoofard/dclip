@@ -50,7 +50,6 @@ public class dclip extends Module {
 
     private static final int RESULT_TIMEOUT_TICKS = 20;
     private static final int RETRY_DELAY_TICKS = 2;
-    private static final int GROUND_CLIP_TIMEOUT_TICKS = 100;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
@@ -95,22 +94,6 @@ public class dclip extends Module {
         .build()
     );
 
-    private final Setting<Boolean> groundFallback = sgGeneral.add(new BoolSetting.Builder()
-        .name("ground-fallback")
-        .description("If the server refuses a downward clip, keeps forcing you down through the ground in smaller teleports until you reach the target. You may take some damage.")
-        .defaultValue(true)
-        .build()
-    );
-
-    private final Setting<Integer> groundStep = sgGeneral.add(new IntSetting.Builder()
-        .name("ground-step")
-        .description("How many blocks each ground fallback teleport moves down.")
-        .defaultValue(30)
-        .range(1, 100)
-        .sliderRange(5, 60)
-        .build()
-    );
-
     private final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
 
     // Main thread state
@@ -123,7 +106,6 @@ public class dclip extends Module {
     private boolean lastUp;
     private boolean lastUsedStepping;
     private Boolean forceStepping;
-    private double lastLandingY = Double.NaN;
 
     // Multi-tick stepping state
     private boolean stepping;
@@ -132,22 +114,9 @@ public class dclip extends Module {
     private double stepZ;
     private double stepTotalDistance;
 
-    // Ground fallback state
-    private double groundTargetY;
-    private double groundX;
-    private double groundY;
-    private double groundZ;
-    private int groundTicks;
-    private int groundDelayTicks;
-
     // Shared with the network thread
     private volatile boolean awaitingResult;
     private volatile boolean setbackDetected;
-    private volatile boolean groundClipping;
-    private volatile double setbackX;
-    private volatile double setbackY;
-    private volatile double setbackZ;
-    private volatile boolean hasSetbackPosition;
 
     private final Scheduler scheduler = new Scheduler();
 
@@ -174,8 +143,6 @@ public class dclip extends Module {
         pendingDelay = 0;
         awaitingResult = false;
         setbackDetected = false;
-        groundClipping = false;
-        hasSetbackPosition = false;
         retriesLeft = retries.get();
         forceStepping = null;
     }
@@ -190,16 +157,7 @@ public class dclip extends Module {
             if (setbackDetected) {
                 setbackDetected = false;
 
-                if (groundClipping) {
-                    // Server set us back; wait for the client to apply the teleport, then keep forcing down
-                    awaitingResult = false;
-                    if (hasSetbackPosition) {
-                        groundX = setbackX;
-                        groundY = setbackY;
-                        groundZ = setbackZ;
-                    }
-                    groundDelayTicks = RETRY_DELAY_TICKS;
-                } else if (awaitingResult) {
+                if (awaitingResult) {
                     awaitingResult = false;
                     stepping = false;
 
@@ -210,23 +168,10 @@ public class dclip extends Module {
                         pendingUp = lastUp;
                         pendingDelay = RETRY_DELAY_TICKS;
                         forceStepping = !lastUsedStepping;
-                    } else if (groundFallback.get() && !lastUp) {
-                        startGroundClipping();
                     } else {
                         error("Server rejected the clip and set you back. Your server may not allow clipping this far.");
                     }
                 }
-            }
-
-            if (groundClipping) {
-                if (mc.player == null || mc.level == null) {
-                    groundClipping = false;
-                    awaitingResult = false;
-                    return;
-                }
-
-                groundTick();
-                return;
             }
 
             if (awaitingResult && !stepping && --resultTicks <= 0) {
@@ -284,15 +229,10 @@ public class dclip extends Module {
 
         @EventHandler
         private void onReceive(PacketEvent.Receive event) {
-            if (!awaitingResult && !groundClipping) return;
-            if (!(event.packet instanceof ClientboundPlayerPositionPacket packet)) return;
+            if (!awaitingResult) return;
+            if (!(event.packet instanceof ClientboundPlayerPositionPacket)) return;
 
             // The server teleported us back, so the clip was rejected
-            Vec3 position = packet.change().position();
-            setbackX = position.x;
-            setbackY = position.y;
-            setbackZ = position.z;
-            hasSetbackPosition = true;
             setbackDetected = true;
         }
 
@@ -302,9 +242,6 @@ public class dclip extends Module {
             stepping = false;
             awaitingResult = false;
             setbackDetected = false;
-            groundClipping = false;
-            groundDelayTicks = 0;
-            hasSetbackPosition = false;
             suppressOwnPositionPackets = false;
         }
     }
@@ -327,8 +264,6 @@ public class dclip extends Module {
             error("No cave or open space found within %d blocks %s you.", maxDistance.get(), up ? "above" : "below");
             return false;
         }
-
-        lastLandingY = landingY;
 
         Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
         double startX = vehicle != null ? vehicle.getX() : mc.player.getX();
@@ -391,91 +326,6 @@ public class dclip extends Module {
         if (stepY == stepTargetY) {
             stepping = false;
             info("Clipped (highlight)%.1f(default) blocks %s to Y (highlight)%d(default).", stepTotalDistance, lastUp ? "up" : "down", Mth.floor(stepTargetY));
-        }
-    }
-
-    // Called when the server refuses a downward clip: forces the player down through the ground in smaller teleports until the target is reached
-    private void startGroundClipping() {
-        if (Double.isNaN(lastLandingY)) {
-            error("Server rejected the clip and set you back. Your server may not allow clipping this far.");
-            return;
-        }
-
-        Entity vehicle = mc.player != null && mc.player.isPassenger() ? mc.player.getVehicle() : null;
-        Entity self = vehicle != null ? vehicle : mc.player;
-
-        groundClipping = true;
-        groundTargetY = lastLandingY;
-        if (vehicle == null && hasSetbackPosition) {
-            groundX = setbackX;
-            groundY = setbackY;
-            groundZ = setbackZ;
-        } else if (self != null) {
-            groundX = self.getX();
-            groundY = self.getY();
-            groundZ = self.getZ();
-        }
-        groundTicks = 0;
-        groundDelayTicks = RETRY_DELAY_TICKS;
-        awaitingResult = false;
-        pending = false;
-        stepping = false;
-        warning("Server rejected the clip, forcing through the ground in %d block steps...", groundStep.get());
-    }
-
-    // One tick of the ground fallback. Setbacks do not stop it; it keeps pushing down from wherever the server puts us.
-    private void groundTick() {
-        if (mc.player == null || mc.level == null) {
-            groundClipping = false;
-            awaitingResult = false;
-            return;
-        }
-
-        if (groundTicks++ >= GROUND_CLIP_TIMEOUT_TICKS) {
-            groundClipping = false;
-            awaitingResult = false;
-            error("Server kept rejecting the ground clip. Giving up.");
-            return;
-        }
-
-        if (groundDelayTicks > 0) {
-            groundDelayTicks--;
-            return;
-        }
-
-        if (!mc.player.isAlive()) {
-            groundClipping = false;
-            awaitingResult = false;
-            error("You died while forcing through the ground.");
-            return;
-        }
-
-        // Wait a bit after the final step so a rejection can still be detected
-        if (awaitingResult) {
-            if (--resultTicks <= 0) {
-                awaitingResult = false;
-                groundClipping = false;
-                info("Forced through the ground to Y (highlight)%d(default).", Mth.floor(groundTargetY));
-            }
-            return;
-        }
-
-        Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
-
-        if (groundY <= groundTargetY + 1.0E-3) {
-            awaitingResult = true;
-            resultTicks = RESULT_TIMEOUT_TICKS;
-            return;
-        }
-
-        double stepY = Math.max(groundTargetY, groundY - groundStep.get());
-        vclipTo(groundX, stepY, groundZ, vehicle);
-        suppressOwnPositionPackets = true;
-        groundY = stepY;
-
-        if (stepY <= groundTargetY + 1.0E-3) {
-            awaitingResult = true;
-            resultTicks = RESULT_TIMEOUT_TICKS;
         }
     }
 
