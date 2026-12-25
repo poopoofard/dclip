@@ -1,25 +1,36 @@
 package com.dclip.addon.modules;
 
+import com.dclip.addon.clip.ClipPlanner;
 import meteordevelopment.meteorclient.MeteorClient;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
+import meteordevelopment.meteorclient.mixininterface.IServerboundMovePlayerPacket;
 import meteordevelopment.meteorclient.settings.BoolSetting;
 import meteordevelopment.meteorclient.settings.IntSetting;
 import meteordevelopment.meteorclient.settings.Setting;
 import meteordevelopment.meteorclient.settings.SettingGroup;
 import meteordevelopment.meteorclient.systems.modules.Categories;
 import meteordevelopment.meteorclient.systems.modules.Module;
+import meteordevelopment.meteorclient.utils.player.PlayerUtils;
+import meteordevelopment.meteorclient.utils.world.TickRate;
 import meteordevelopment.orbit.EventHandler;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.Connection;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.game.ClientboundMoveVehiclePacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ServerboundClientTickEndPacket;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundMoveVehiclePacket;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.BaseFireBlock;
 import net.minecraft.world.level.block.CactusBlock;
 import net.minecraft.world.level.block.CampfireBlock;
@@ -37,19 +48,18 @@ import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.Locale;
+import java.util.function.DoublePredicate;
 
 public class dclip extends Module {
-    // Up to this distance a single jump works on both vanilla and CraftBukkit-family servers.
-    // Vanilla allows at most 5 move packets per tick, which gives 10 * sqrt(5) = ~22.3 blocks.
-    private static final double MAX_UNIVERSAL_JUMP = 22.0;
-    // Each step of a multi-tick clip uses 5 move packets and stays inside the vanilla limit (10 * sqrt(5) blocks)
-    private static final int STEP_PACKETS = 5;
-    private static final double STEP_DISTANCE = 22.0;
-    // 20 move packets per tick on CraftBukkit-family servers = 200 blocks
-    private static final int MAX_PACKETS = 20;
-
-    private static final int RESULT_TIMEOUT_TICKS = 20;
+    private static final int OWN_PACKET_TAG = 1337;
+    private static final int VERIFY_BASE_TICKS = 20;
+    private static final int VERIFY_MAX_TICKS = 60;
     private static final int RETRY_DELAY_TICKS = 2;
+    private static final double NUDGE_UP = 0.05;
+    // Paper lets several vehicle hops share one server tick. Three hops after 13 fillers stay inside both its
+    // distance limit (20 blocks per packet) and its packet allowance (20, minus one per moving packet).
+    private static final int VEHICLE_BURST_HOPS = 3;
+    private static final int VEHICLE_BURST_FILLERS = 13;
 
     private final SettingGroup sgGeneral = settings.getDefaultGroup();
 
@@ -80,43 +90,74 @@ public class dclip extends Module {
 
     private final Setting<Boolean> center = sgGeneral.add(new BoolSetting.Builder()
         .name("center")
-        .description("Centers you in the block before clipping. Adds horizontal movement, which servers reject as 'moved wrongly'.")
+        .description("Centers you in the block before clipping when the horizontal move is collision free at your current height.")
         .defaultValue(false)
         .build()
     );
 
     private final Setting<Integer> retries = sgGeneral.add(new IntSetting.Builder()
         .name("retries")
-        .description("How many times to retry when the server rejects the clip and sets you back.")
-        .defaultValue(1)
-        .range(0, 3)
-        .sliderRange(0, 3)
+        .description("How many times to retry after the server rejects a clip and sets you back. Default 3, range 0 to 10.")
+        .defaultValue(3)
+        .range(0, 10)
+        .sliderRange(0, 10)
         .build()
     );
 
     private final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
 
-    // Main thread state
-    private boolean pending;
-    private boolean pendingUp;
-    private int pendingDelay;
-    private int resultTicks;
-    private int retriesLeft;
-    private boolean suppressOwnPositionPackets;
-    private boolean lastUp;
-    private boolean lastUsedStepping;
-    private Boolean forceStepping;
+    private enum State {
+        IDLE,
+        SETTLE,
+        HOLD,
+        RETRY_WAIT,
+        VERIFY
+    }
 
-    // Multi-tick stepping state
-    private boolean stepping;
-    private double stepTargetY;
-    private double stepX;
-    private double stepZ;
-    private double stepTotalDistance;
+    private record RoutePlan(ClipPlanner.Profile profile, double[] route, double landingY,
+                             double targetX, double targetZ, double directDistance) {}
+
+    private State state = State.IDLE;
+    private boolean queued;
+    private boolean queuedUp;
+
+    private ResourceKey<Level> dimensionKey;
+    private Entity activeVehicle;
+    private volatile boolean vehicleMode;
+    private boolean lastUp;
+
+    private boolean hasLanding;
+    private double landingY;
+    private int landingBlockX;
+    private int landingBlockZ;
+    private ClipPlanner.Profile attemptProfile;
+    private double[] route;
+    private int routeIndex;
+    private double targetX;
+    private double targetZ;
+    private double clipDistance;
+    private int retriesLeft;
+    private int consecutiveCraftBukkitFailures;
+    // Not cleared by resetState: stays latched for the rest of this server session
+    private boolean legacyRejected;
+
+    private boolean holding;
+    private boolean suppressRestOfTick;
+    private boolean sendingOwnPacket;
+    private double holdX;
+    private double holdY;
+    private double holdZ;
+    private int gapRemaining;
+    private int retryDelay;
+    private int verifyTicks;
 
     // Shared with the network thread
-    private volatile boolean awaitingResult;
+    private volatile boolean setbackArmed;
     private volatile boolean setbackDetected;
+
+    // Landing scan state
+    private boolean searchFoundLanding;
+    private double searchNearestDistance;
 
     private final Scheduler scheduler = new Scheduler();
 
@@ -132,310 +173,718 @@ public class dclip extends Module {
         queue(false);
     }
 
+    @Override
+    public void onDeactivate() {
+        if (state != State.IDLE || queued) resetState();
+    }
+
     /**
      * Queues a clip for the start of the next client tick.
      *
      * @param up true to clip up, false to clip down
      */
     public void queue(boolean up) {
-        pending = true;
-        pendingUp = up;
-        pendingDelay = 0;
-        awaitingResult = false;
+        resetState();
+        queued = true;
+        queuedUp = up;
+    }
+
+    private void resetState() {
+        queued = false;
+        state = State.IDLE;
+        dimensionKey = null;
+        activeVehicle = null;
+        vehicleMode = false;
+        hasLanding = false;
+        landingY = 0;
+        landingBlockX = 0;
+        landingBlockZ = 0;
+        attemptProfile = null;
+        route = null;
+        routeIndex = 0;
+        targetX = 0;
+        targetZ = 0;
+        clipDistance = 0;
+        retriesLeft = 0;
+        consecutiveCraftBukkitFailures = 0;
+        holding = false;
+        suppressRestOfTick = false;
+        sendingOwnPacket = false;
+        holdX = 0;
+        holdY = 0;
+        holdZ = 0;
+        gapRemaining = 0;
+        retryDelay = 0;
+        verifyTicks = 0;
+        setbackArmed = false;
         setbackDetected = false;
-        retriesLeft = retries.get();
-        forceStepping = null;
+        searchFoundLanding = false;
+        searchNearestDistance = 0;
     }
 
     private final class Scheduler {
         @EventHandler
         private void onTick(TickEvent.Pre event) {
-            // Safety net in case the previous tick's ClientTickEnd was never sent (e.g. singleplayer pause)
-            suppressOwnPositionPackets = false;
+            // Safety net in case the previous tick's ClientTickEnd was never sent
+            suppressRestOfTick = false;
 
-            // Handle a rejection the server sent in response to the clip
-            if (setbackDetected) {
-                setbackDetected = false;
-
-                if (awaitingResult) {
-                    awaitingResult = false;
-                    stepping = false;
-
-                    if (retriesLeft > 0) {
-                        retriesLeft--;
-                        warning("Server rejected the clip, retrying...");
-                        pending = true;
-                        pendingUp = lastUp;
-                        pendingDelay = RETRY_DELAY_TICKS;
-                        forceStepping = !lastUsedStepping;
-                    } else {
-                        error("Server rejected the clip and set you back. Your server may not allow clipping this far.");
-                    }
-                }
-            }
-
-            if (awaitingResult && !stepping && --resultTicks <= 0) {
-                awaitingResult = false;
-            }
-
-            if (pending) {
-                if (mc.player == null || mc.level == null) return;
-
-                if (pendingDelay > 0) {
-                    pendingDelay--;
-                    return;
-                }
-
-                pending = false;
-                stepping = false;
-
-                if (performClip(pendingUp)) {
-                    awaitingResult = true;
-                    resultTicks = RESULT_TIMEOUT_TICKS;
-                } else {
-                    awaitingResult = false;
-                }
-
-                if (isActive()) disable();
+            if (mc.player == null || mc.level == null) {
+                if (state != State.IDLE || queued) resetState();
                 return;
             }
 
-            if (stepping) {
-                if (mc.player == null || mc.level == null) {
-                    stepping = false;
-                    awaitingResult = false;
+            if (state == State.IDLE && queued) {
+                queued = false;
+                startOperation(queuedUp);
+            }
+
+            if (state == State.IDLE) return;
+
+            String abortReason = abortReason();
+            if (abortReason != null) {
+                abortOperation(abortReason);
+                return;
+            }
+
+            if (setbackDetected) {
+                setbackDetected = false;
+                if (setbackArmed) {
+                    handleSetback();
                     return;
                 }
+            }
 
-                step();
+            switch (state) {
+                case SETTLE -> tickSettle();
+                case HOLD -> tickHold();
+                case RETRY_WAIT -> tickRetryWait();
+                case VERIFY -> tickVerify();
+                default -> {}
             }
         }
 
         @EventHandler
         private void onSend(PacketEvent.Send event) {
-            if (!suppressOwnPositionPackets) return;
+            if (sendingOwnPacket) return;
 
             if (event.packet instanceof ServerboundClientTickEndPacket) {
-                suppressOwnPositionPackets = false;
+                suppressRestOfTick = false;
                 return;
             }
 
-            // 26.3+ servers kick if a second packet with a position arrives before ClientTickEnd.
-            // Our own clip packet was already sent before this flag was set, so cancel the client's own position packets for the rest of this tick.
-            if (event.packet instanceof ServerboundMovePlayerPacket packet && packet.hasPosition()) {
+            if (suppressRestOfTick && event.packet instanceof ServerboundMovePlayerPacket packet && packet.hasPosition()) {
+                event.cancel();
+                return;
+            }
+
+            if (holding && (event.packet instanceof ServerboundMovePlayerPacket || event.packet instanceof ServerboundMoveVehiclePacket)) {
                 event.cancel();
             }
         }
 
         @EventHandler
         private void onReceive(PacketEvent.Receive event) {
-            if (!awaitingResult) return;
-            if (!(event.packet instanceof ClientboundPlayerPositionPacket)) return;
+            if (!setbackArmed) return;
 
-            // The server teleported us back, so the clip was rejected
-            setbackDetected = true;
+            if (vehicleMode) {
+                if (event.packet instanceof ClientboundMoveVehiclePacket) setbackDetected = true;
+            } else if (event.packet instanceof ClientboundPlayerPositionPacket) {
+                setbackDetected = true;
+            }
         }
 
         @EventHandler
         private void onGameLeft(GameLeftEvent event) {
-            pending = false;
-            stepping = false;
-            awaitingResult = false;
-            setbackDetected = false;
-            suppressOwnPositionPackets = false;
+            legacyRejected = false;
+            resetState();
         }
     }
 
-    // Performs the scan and starts the clip. Returns true if a clip was started.
-    private boolean performClip(boolean up) {
-        if (mc.player == null || mc.level == null) return false;
-
-        int x = Mth.floor(mc.player.getX());
-        int z = Mth.floor(mc.player.getZ());
-
-        if (!mc.level.getChunkSource().hasChunk(x >> 4, z >> 4)) {
-            error("You are in an unloaded chunk.");
-            return false;
-        }
-
-        double landingY = up ? findSpaceAbove(x, z) : findSpaceBelow(x, z);
-
-        if (Double.isNaN(landingY)) {
-            error("No cave or open space found within %d blocks %s you.", maxDistance.get(), up ? "above" : "below");
-            return false;
-        }
-
-        Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
-        double startX = vehicle != null ? vehicle.getX() : mc.player.getX();
-        double startY = vehicle != null ? vehicle.getY() : mc.player.getY();
-        double startZ = vehicle != null ? vehicle.getZ() : mc.player.getZ();
-        double targetX = center.get() ? x + 0.5 : startX;
-        double targetZ = center.get() ? z + 0.5 : startZ;
-        double distance = Math.sqrt(Mth.square(targetX - startX) + Mth.square(landingY - startY) + Mth.square(targetZ - startZ));
-
+    private void startOperation(boolean up) {
         lastUp = up;
-        lastUsedStepping = false;
-
-        // Pure vertical clips can be split into multiple ticks of at most 22 blocks, which every server allows
-        boolean canStep = vehicle == null && targetX == startX && targetZ == startZ && distance > MAX_UNIVERSAL_JUMP;
-        boolean useStepping = canStep && (forceStepping != null ? forceStepping : !isCraftBukkitServer());
-        forceStepping = null;
-
-        if (useStepping) {
-            stepping = true;
-            lastUsedStepping = true;
-            stepTargetY = landingY;
-            stepX = targetX;
-            stepZ = targetZ;
-            stepTotalDistance = distance;
-            step();
-            return true;
-        }
-
-        vclipTo(targetX, landingY, targetZ, vehicle);
-        suppressOwnPositionPackets = true;
-
-        info("Clipped (highlight)%.1f(default) blocks %s to Y (highlight)%d(default).", distance, up ? "up" : "down", Mth.floor(landingY));
-        return true;
+        dimensionKey = mc.level.dimension();
+        activeVehicle = currentVehicle();
+        vehicleMode = activeVehicle != null;
+        retriesLeft = retries.get();
+        consecutiveCraftBukkitFailures = 0;
+        hasLanding = false;
+        attemptProfile = null;
+        route = null;
+        routeIndex = 0;
+        clipDistance = 0;
+        setbackArmed = false;
+        setbackDetected = false;
+        suppressRestOfTick = false;
+        enterSettle();
     }
 
-    // Performs one tick of a multi-tick clip. Each step uses the vanilla limit of 5 move packets per tick (~22 blocks).
-    private void step() {
-        if (mc.player == null || mc.level == null) {
-            stepping = false;
-            awaitingResult = false;
+    private void enterSettle() {
+        Entity self = selfEntity();
+        if (self == null) return;
+
+        holdX = self.getX();
+        holdY = self.getY();
+        holdZ = self.getZ();
+        state = State.SETTLE;
+        holding = true;
+        gapRemaining = settleGapTicks();
+        holdEntity(holdX, holdY, holdZ);
+    }
+
+    private int settleGapTicks() {
+        float tps = TickRate.INSTANCE.getTickRate();
+        if (!(tps > 0.0F)) tps = 20.0F;
+
+        int ticks = (int) Math.ceil(20.0 / tps) + 1;
+        return Math.max(2, Math.min(10, ticks));
+    }
+
+    private void tickSettle() {
+        Entity self = selfEntity();
+        if (self == null) {
+            resetState();
             return;
         }
 
-        double remaining = stepTargetY - mc.player.getY();
-        double stepY = Math.abs(remaining) <= STEP_DISTANCE ? stepTargetY : mc.player.getY() + Math.signum(remaining) * STEP_DISTANCE;
-
-        for (int packetNumber = 0; packetNumber < STEP_PACKETS - 1; packetNumber++) {
-            mc.player.connection.send(new ServerboundMovePlayerPacket.StatusOnly(true, mc.player.horizontalCollision));
+        holdEntity(holdX, holdY, holdZ);
+        if (gapRemaining > 0) {
+            gapRemaining--;
+            return;
         }
 
-        mc.player.connection.send(new ServerboundMovePlayerPacket.Pos(stepX, stepY, stepZ, true, mc.player.horizontalCollision));
-        mc.player.setPos(stepX, stepY, stepZ);
+        boolean planned = hasLanding ? replanToOriginal() : findLandingAndPlan();
+        if (!planned) return;
+
+        if (route == null || routeIndex >= route.length) {
+            fail("No clip route found.");
+            return;
+        }
+
+        if (sendHop(route[routeIndex])) routeIndex++;
+    }
+
+    private void tickHold() {
+        Entity self = selfEntity();
+        if (self == null) {
+            resetState();
+            return;
+        }
+
+        holdEntity(holdX, holdY, holdZ);
+        if (gapRemaining > 0) {
+            gapRemaining--;
+            return;
+        }
+
+        if (route == null) {
+            fail("No clip route found.");
+            return;
+        }
+
+        if (routeIndex < route.length) {
+            if (sendHop(route[routeIndex])) routeIndex++;
+            return;
+        }
+
+        if (vehicleMode) {
+            beginVerify();
+        } else {
+            nudgeAndBeginVerify();
+        }
+    }
+
+    private void tickRetryWait() {
+        if (--retryDelay <= 0) {
+            enterSettle();
+            if (state == State.SETTLE) tickSettle();
+        }
+    }
+
+    private void tickVerify() {
+        if (verifyTicks > 0) {
+            verifyTicks--;
+            if (verifyTicks > 0) return;
+        }
+
+        succeed();
+    }
+
+    private void handleSetback() {
+        holding = false;
+        suppressRestOfTick = false;
+
+        if (attemptProfile == ClipPlanner.Profile.CRAFTBUKKIT_LEGACY) {
+            legacyRejected = true;
+            fail("This server allows about 50 blocks per hop on foot. Sit in a boat to clip any distance.");
+            return;
+        }
+
+        boolean resync = state == State.RETRY_WAIT || (state == State.SETTLE && hasLanding);
+        if (resync) {
+            state = State.RETRY_WAIT;
+            retryDelay = RETRY_DELAY_TICKS;
+            return;
+        }
+
+        if (attemptProfile != ClipPlanner.Profile.UNIVERSAL) {
+            consecutiveCraftBukkitFailures++;
+        } else {
+            consecutiveCraftBukkitFailures = 0;
+        }
+
+        if (retriesLeft > 0) {
+            retriesLeft--;
+            warning("Server rejected the clip, retrying...");
+            state = State.RETRY_WAIT;
+            retryDelay = RETRY_DELAY_TICKS;
+        } else {
+            fail("Server rejected the clip and set you back. Your server may not allow clipping this far.");
+        }
+    }
+
+    private void abortOperation(String reason) {
+        resetState();
+        if (!"disconnected".equals(reason)) warning("Clip aborted: %s.", reason);
+        if (isActive()) disable();
+    }
+
+    private String abortReason() {
+        if (mc.player == null || mc.level == null || mc.getConnection() == null || mc.getConnection().getConnection() == null) {
+            return "disconnected";
+        }
+        if (mc.player.isDeadOrDying() || !mc.player.isAlive()) return "you died";
+        if (mc.player.isSleeping()) return "you are sleeping";
+        if (dimensionKey != null && !dimensionKey.equals(mc.level.dimension())) return "dimension changed";
+
+        Entity current = currentVehicle();
+        if (vehicleMode) {
+            if (current != activeVehicle || activeVehicle == null || activeVehicle.isRemoved()) return "vehicle changed";
+        } else if (current != null) {
+            return "vehicle changed";
+        }
+
+        return null;
+    }
+
+    private void fail(String message, Object... args) {
+        error(message, args);
+        resetState();
+        if (isActive()) disable();
+    }
+
+    private void succeed() {
+        info("Clipped (highlight)%.1f(default) blocks %s to Y (highlight)%d(default).", clipDistance, lastUp ? "up" : "down", Mth.floor(landingY));
+        resetState();
+        if (isActive()) disable();
+    }
+
+    private Entity selfEntity() {
+        if (mc.player == null) return null;
+        return activeVehicle != null ? activeVehicle : mc.player;
+    }
+
+    private Entity currentVehicle() {
+        if (mc.player == null || !mc.player.isPassenger()) return null;
+        Entity root = mc.player.getRootVehicle();
+        if (root != null && root != mc.player) return root;
+        return mc.player.getVehicle();
+    }
+
+    private void holdEntity(double x, double y, double z) {
+        Entity self = selfEntity();
+        if (self == null) return;
+
+        self.setPos(x, y, z);
+        self.setDeltaMovement(Vec3.ZERO);
+    }
+
+    private Connection connection() {
+        return mc.getConnection() == null ? null : mc.getConnection().getConnection();
+    }
+
+    private void sendOwn(Connection connection, Packet<?> packet, boolean flush) {
+        boolean previous = sendingOwnPacket;
+        sendingOwnPacket = true;
+        try {
+            connection.send(packet, null, flush);
+        } finally {
+            sendingOwnPacket = previous;
+        }
+    }
+
+    private static void tagOwn(ServerboundMovePlayerPacket packet) {
+        ((IServerboundMovePlayerPacket) packet).meteor$setTag(OWN_PACKET_TAG);
+    }
+
+    private boolean sendHop(double hopY) {
+        Entity self = selfEntity();
+        Connection connection = connection();
+        if (self == null || mc.player == null || connection == null) {
+            resetState();
+            return false;
+        }
+
+        double distance = directDistance(self.getX(), self.getY(), self.getZ(), targetX, hopY, targetZ);
+        setbackArmed = true;
+
+        if (!vehicleMode) {
+            int packets = Math.max(1, ClipPlanner.packetsFor(attemptProfile, false, distance));
+
+            for (int i = 0; i < packets - 1; i++) {
+                ServerboundMovePlayerPacket.StatusOnly filler =
+                    new ServerboundMovePlayerPacket.StatusOnly(false, mc.player.horizontalCollision);
+                tagOwn(filler);
+                sendOwn(connection, filler, false);
+            }
+
+            mc.player.setPos(targetX, hopY, targetZ);
+            mc.player.setDeltaMovement(Vec3.ZERO);
+            mc.player.resetFallDistance();
+
+            ServerboundMovePlayerPacket.Pos position =
+                new ServerboundMovePlayerPacket.Pos(targetX, hopY, targetZ, false, mc.player.horizontalCollision);
+            tagOwn(position);
+            sendOwn(connection, position, true);
+        } else {
+            if (activeVehicle == null || activeVehicle.isRemoved()) {
+                resetState();
+                return false;
+            }
+
+            int lastHop = attemptProfile == ClipPlanner.Profile.UNIVERSAL
+                ? routeIndex : Math.min(route.length, routeIndex + VEHICLE_BURST_HOPS) - 1;
+            int packets = lastHop > routeIndex
+                ? VEHICLE_BURST_FILLERS + 1 : Math.max(1, ClipPlanner.packetsFor(attemptProfile, true, distance));
+
+            for (int i = 0; i < packets - 1; i++) {
+                sendOwn(connection, ServerboundMoveVehiclePacket.fromEntity(activeVehicle), false);
+            }
+
+            activeVehicle.setPos(targetX, hopY, targetZ);
+            activeVehicle.setDeltaMovement(Vec3.ZERO);
+            sendOwn(connection, ServerboundMoveVehiclePacket.fromEntity(activeVehicle), routeIndex == lastHop);
+
+            while (routeIndex < lastHop) {
+                hopY = route[++routeIndex];
+                activeVehicle.setPos(targetX, hopY, targetZ);
+                sendOwn(connection, ServerboundMoveVehiclePacket.fromEntity(activeVehicle), routeIndex == lastHop);
+            }
+        }
+
+        holdX = targetX;
+        holdY = hopY;
+        holdZ = targetZ;
+        state = State.HOLD;
+        holding = true;
+        gapRemaining = settleGapTicks();
+        return true;
+    }
+
+    private void nudgeAndBeginVerify() {
+        if (mc.player == null) {
+            resetState();
+            return;
+        }
+
+        Connection connection = connection();
+        if (connection == null) {
+            resetState();
+            return;
+        }
+
+        double nudgeY = holdY + NUDGE_UP;
+        ServerboundMovePlayerPacket.PosRot nudge = new ServerboundMovePlayerPacket.PosRot(
+            holdX, nudgeY, holdZ,
+            mc.player.getYRot(), mc.player.getXRot(),
+            false, mc.player.horizontalCollision
+        );
+        tagOwn(nudge);
+        sendOwn(connection, nudge, true);
+
+        mc.player.setPos(holdX, nudgeY, holdZ);
         mc.player.setDeltaMovement(Vec3.ZERO);
         mc.player.resetFallDistance();
 
-        suppressOwnPositionPackets = true;
-        awaitingResult = true;
-        resultTicks = RESULT_TIMEOUT_TICKS;
-
-        if (stepY == stepTargetY) {
-            stepping = false;
-            info("Clipped (highlight)%.1f(default) blocks %s to Y (highlight)%d(default).", stepTotalDistance, lastUp ? "up" : "down", Mth.floor(stepTargetY));
-        }
+        holding = false;
+        suppressRestOfTick = true;
+        state = State.VERIFY;
+        verifyTicks = verifyTimeoutTicks();
     }
 
-    private void vclipTo(double targetX, double targetY, double targetZ, Entity vehicle) {
-        if (vehicle != null) {
-            // Vehicle version
-            int packetsRequired = packetsRequired(targetX - vehicle.getX(), targetY - vehicle.getY(), targetZ - vehicle.getZ());
+    private void beginVerify() {
+        holding = false;
+        suppressRestOfTick = false;
+        state = State.VERIFY;
+        verifyTicks = verifyTimeoutTicks();
+    }
 
-            for (int packetNumber = 0; packetNumber < (packetsRequired - 1); packetNumber++) {
-                mc.player.connection.send(ServerboundMoveVehiclePacket.fromEntity(vehicle));
-            }
+    private int verifyTimeoutTicks() {
+        int pingTicks = (int) Math.ceil(Math.max(0, PlayerUtils.getPing()) / 50.0);
+        return Math.min(VERIFY_MAX_TICKS, VERIFY_BASE_TICKS + pingTicks);
+    }
 
-            vehicle.setPos(targetX, targetY, targetZ);
-            mc.player.connection.send(ServerboundMoveVehiclePacket.fromEntity(vehicle));
+    private String boatHint() {
+        return isCraftBukkitServer() && !vehicleMode ? " Sit in a boat to clip any distance." : "";
+    }
+
+    private double hopLimit() {
+        ClipPlanner.Profile profile;
+        if (!isCraftBukkitServer()) {
+            profile = ClipPlanner.Profile.UNIVERSAL;
+        } else if (legacyRejected) {
+            profile = ClipPlanner.Profile.CRAFTBUKKIT;
         } else {
-            // Player version
-            int packetsRequired = packetsRequired(targetX - mc.player.getX(), targetY - mc.player.getY(), targetZ - mc.player.getZ());
+            profile = ClipPlanner.Profile.CRAFTBUKKIT_LEGACY;
+        }
+        return ClipPlanner.maxHop(profile, vehicleMode);
+    }
 
-            for (int packetNumber = 0; packetNumber < (packetsRequired - 1); packetNumber++) {
-                mc.player.connection.send(new ServerboundMovePlayerPacket.StatusOnly(true, mc.player.horizontalCollision));
+    private boolean findLandingAndPlan() {
+        Entity self = selfEntity();
+        if (self == null) return false;
+
+        double startX = self.getX();
+        double startY = self.getY();
+        double startZ = self.getZ();
+        int blockX = Mth.floor(startX);
+        int blockZ = Mth.floor(startZ);
+
+        if (!mc.level.getChunkSource().hasChunk(blockX >> 4, blockZ >> 4)) {
+            fail("You are in an unloaded chunk.");
+            return false;
+        }
+
+        double tx = startX;
+        double tz = startZ;
+        if (center.get() && isHorizontalMoveFree(self, blockX + 0.5, blockZ + 0.5)) {
+            tx = blockX + 0.5;
+            tz = blockZ + 0.5;
+        }
+
+        DoublePredicate fits = fitsPredicate(self, tx, tz);
+        LandingArea area = createLandingArea(self, blockX, blockZ, tx, tz);
+        searchFoundLanding = false;
+        searchNearestDistance = Double.MAX_VALUE;
+
+        RoutePlan plan = lastUp
+            ? findSpaceAbove(blockX, blockZ, startX, startY, startZ, tx, tz, fits, area)
+            : findSpaceBelow(blockX, blockZ, startX, startY, startZ, tx, tz, fits, area);
+
+        if (plan == null) {
+            if (searchFoundLanding) {
+                fail("No clip route found: nearest landing is (highlight)%.1f(default) blocks away (this server allows about %.0f per hop and there are no gaps to stop in).%s", searchNearestDistance, hopLimit(), boatHint());
+            } else {
+                fail("No cave or open space found within %d blocks %s you.", maxDistance.get(), lastUp ? "above" : "below");
             }
-
-            mc.player.connection.send(new ServerboundMovePlayerPacket.Pos(targetX, targetY, targetZ, true, mc.player.horizontalCollision));
-            mc.player.setPos(targetX, targetY, targetZ);
-            mc.player.setDeltaMovement(Vec3.ZERO);
-            mc.player.resetFallDistance();
-        }
-    }
-
-    // Picks the number of move packets that the distance needs on vanilla and CraftBukkit-family (Paper, Spigot, Purpur, ...) servers.
-    // CraftBukkit-family allows 10 blocks per move packet sent in a tick (up to 20 packets = 200 blocks).
-    // Vanilla allows at most 5 move packets per tick and 10 * sqrt(packets) blocks (so a single jump is limited to ~22.3 blocks).
-    private static int packetsRequired(double dx, double dy, double dz) {
-        double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
-
-        if (distance <= 10.0) return 1;
-
-        if (distance <= MAX_UNIVERSAL_JUMP) {
-            // Satisfies vanilla (100 * packets) and CraftBukkit-family ((10 * packets)^2)
-            return Math.min(5, (int) Math.ceil(distance * distance / 100.0));
+            return false;
         }
 
-        int packets = (int) Math.ceil(distance / 10.0);
+        // Living mounts pass their fall damage on to the rider, boats take none
+        if (activeVehicle instanceof LivingEntity && !lastUp) {
+            double damage = startY - plan.landingY() - mc.player.getAttributeValue(Attributes.SAFE_FALL_DISTANCE);
+            if (damage >= mc.player.getHealth() - 1.0F) {
+                fail("Clipping (highlight)%.1f(default) blocks down on this mount would kill you. Use a boat or dismount.", plan.directDistance());
+                return false;
+            }
+        }
 
-        // Above 200 blocks this wouldn't work on CraftBukkit-family servers anyway, so just send a single packet
-        return packets > MAX_PACKETS ? 1 : packets;
+        hasLanding = true;
+        landingY = plan.landingY();
+        landingBlockX = blockX;
+        landingBlockZ = blockZ;
+        attemptProfile = plan.profile();
+        route = plan.route();
+        routeIndex = 0;
+        targetX = plan.targetX();
+        targetZ = plan.targetZ();
+        clipDistance = plan.directDistance();
+        return true;
     }
 
-    // Looks for the lowest open space below the player that has a solid floor
-    private double findSpaceBelow(int x, int z) {
-        int feetBlockY = Mth.floor(mc.player.getY());
+    private boolean replanToOriginal() {
+        Entity self = selfEntity();
+        if (self == null) return false;
+
+        double startX = self.getX();
+        double startY = self.getY();
+        double startZ = self.getZ();
+        double tx = startX;
+        double tz = startZ;
+
+        if (center.get() && isHorizontalMoveFree(self, landingBlockX + 0.5, landingBlockZ + 0.5)) {
+            tx = landingBlockX + 0.5;
+            tz = landingBlockZ + 0.5;
+        }
+
+        DoublePredicate fits = fitsPredicate(self, tx, tz);
+        if (!fits.test(landingY)) {
+            fail("The landing spot is blocked now.");
+            return false;
+        }
+
+        boolean forceUniversal = consecutiveCraftBukkitFailures >= 2;
+        RoutePlan plan = tryPlanLanding(startX, startY, startZ, tx, tz, landingY, fits, forceUniversal);
+        if (plan == null) {
+            double distance = directDistance(startX, startY, startZ, tx, landingY, tz);
+            fail("No clip route found: landing is (highlight)%.1f(default) blocks away (this server allows about %.0f per hop and there are no gaps to stop in).%s", distance, hopLimit(), boatHint());
+            return false;
+        }
+
+        attemptProfile = plan.profile();
+        route = plan.route();
+        routeIndex = 0;
+        targetX = plan.targetX();
+        targetZ = plan.targetZ();
+        return true;
+    }
+
+    private RoutePlan findSpaceBelow(int x, int z, double startX, double startY, double startZ,
+                                     double targetX, double targetZ, DoublePredicate fits, LandingArea area) {
+        int feetBlockY = Mth.floor(startY);
         int highestFloorY = feetBlockY - 1 - minHeight.get();
         int lowestFloorY = Math.max(mc.level.getMinY(), feetBlockY - 2 - maxDistance.get());
-        LandingArea area = createLandingArea(x, z);
 
         for (int floorY = highestFloorY; floorY >= lowestFloorY; floorY--) {
-            // A full block in the clearance space can never fit us, skip early
+            if (startY - (floorY + 1.0) > maxDistance.get()) break;
             if (hasFullCollision(x, floorY + 1, z) || hasFullCollision(x, floorY + 2, z)) continue;
 
             double landingY = landingYAt(x, floorY, z, area);
             if (Double.isNaN(landingY)) continue;
-            if (isValidLanding(landingY, area)) return landingY;
+            if (!isValidLanding(landingY, area)) continue;
+            if (!fits.test(landingY)) continue;
+
+            RoutePlan plan = tryCandidateLanding(startX, startY, startZ, targetX, targetZ, landingY, fits);
+            if (plan != null) return plan;
         }
 
-        return Double.NaN;
+        return null;
     }
 
-    // Looks for the lowest open space above the player that has a solid block below it to stand on
-    private double findSpaceAbove(int x, int z) {
-        int feetBlockY = Mth.floor(mc.player.getY());
-        int startY = feetBlockY + 2; // First block above the player's body
-        int highestY = Math.min(mc.level.getMaxY(), startY + maxDistance.get());
+    private RoutePlan findSpaceAbove(int x, int z, double startX, double startY, double startZ,
+                                     double targetX, double targetZ, DoublePredicate fits, LandingArea area) {
+        int feetBlockY = Mth.floor(startY);
+        int minimumLandingY = feetBlockY + 2;
+        int highestY = Math.min(mc.level.getMaxY(), Mth.floor(startY + maxDistance.get()));
         int lowestFloorY = feetBlockY + 1;
         int highestFloorY = highestY - minHeight.get();
-        LandingArea area = createLandingArea(x, z);
 
         for (int floorY = lowestFloorY; floorY <= highestFloorY; floorY++) {
-            // A full block in the clearance space can never fit us, skip early
+            if (floorY + 1.0 - startY > maxDistance.get()) break;
             if (hasFullCollision(x, floorY + 1, z) || hasFullCollision(x, floorY + 2, z)) continue;
 
             double landingY = landingYAt(x, floorY, z, area);
             if (Double.isNaN(landingY)) continue;
-            if (landingY < startY) continue;
-            if (isValidLanding(landingY, area)) return landingY;
+            if (landingY < minimumLandingY) continue;
+            if (!isValidLanding(landingY, area)) continue;
+            if (!fits.test(landingY)) continue;
+
+            RoutePlan plan = tryCandidateLanding(startX, startY, startZ, targetX, targetZ, landingY, fits);
+            if (plan != null) return plan;
         }
 
-        return Double.NaN;
+        return null;
+    }
+
+    private RoutePlan tryCandidateLanding(double startX, double startY, double startZ,
+                                          double targetX, double targetZ, double landingY, DoublePredicate fits) {
+        double distance = directDistance(startX, startY, startZ, targetX, landingY, targetZ);
+        if (!searchFoundLanding || distance < searchNearestDistance) {
+            searchFoundLanding = true;
+            searchNearestDistance = distance;
+        }
+        return tryPlanLanding(startX, startY, startZ, targetX, targetZ, landingY, fits, false);
+    }
+
+    private RoutePlan tryPlanLanding(double startX, double startY, double startZ,
+                                     double targetX, double targetZ, double landingY,
+                                     DoublePredicate fits, boolean forceUniversal) {
+        double direct = directDistance(startX, startY, startZ, targetX, landingY, targetZ);
+
+        if (!isCraftBukkitServer()) {
+            return makeRoutePlan(ClipPlanner.Profile.UNIVERSAL, startX, startY, startZ, targetX, targetZ, landingY, fits, direct);
+        }
+
+        boolean tryUniversal = forceUniversal
+            || direct <= ClipPlanner.maxHop(ClipPlanner.Profile.UNIVERSAL, vehicleMode);
+        if (tryUniversal) {
+            RoutePlan plan = makeRoutePlan(ClipPlanner.Profile.UNIVERSAL, startX, startY, startZ, targetX, targetZ, landingY, fits, direct);
+            if (plan != null) return plan;
+        }
+
+        RoutePlan plan = makeRoutePlan(ClipPlanner.Profile.CRAFTBUKKIT, startX, startY, startZ, targetX, targetZ, landingY, fits, direct);
+        if (plan != null || legacyRejected) return plan;
+
+        return makeRoutePlan(ClipPlanner.Profile.CRAFTBUKKIT_LEGACY, startX, startY, startZ, targetX, targetZ, landingY, fits, direct);
+    }
+
+    private RoutePlan makeRoutePlan(ClipPlanner.Profile profile,
+                                    double startX, double startY, double startZ,
+                                    double targetX, double targetZ, double landingY,
+                                    DoublePredicate fits, double directDistance) {
+        double maxHop = ClipPlanner.maxHop(profile, vehicleMode);
+        if (!(maxHop > 0.0)) return null;
+
+        double hx = targetX - startX;
+        double hz = targetZ - startZ;
+        double horizontal = Math.sqrt(hx * hx + hz * hz);
+        if (horizontal >= maxHop) return null;
+
+        double maxVerticalHop = Math.sqrt(Math.max(0.0, maxHop * maxHop - horizontal * horizontal));
+        // Paper checks where a vehicle got stopped instead of where it is going, so it may pass through solid stops
+        boolean solidStops = vehicleMode && profile != ClipPlanner.Profile.UNIVERSAL;
+        double[] route = ClipPlanner.planRoute(startY, landingY, maxVerticalHop, solidStops ? y -> true : fits);
+        if (route == null || route.length == 0) return null;
+
+        return new RoutePlan(profile, route, landingY, targetX, targetZ, directDistance);
+    }
+
+    private DoublePredicate fitsPredicate(Entity self, double targetX, double targetZ) {
+        return y -> fitsAt(self, targetX, y, targetZ);
+    }
+
+    private boolean fitsAt(Entity self, double x, double y, double z) {
+        if (!Double.isFinite(y)) return false;
+
+        AABB box = self.getBoundingBox().move(x - self.getX(), y - self.getY(), z - self.getZ());
+        if (box.minY < mc.level.getMinY() || box.maxY > mc.level.getMaxY() + 1.0) return false;
+        if (!mc.level.noCollision(self, box)) return false;
+
+        return !avoidHazards.get() || !hasHazard(box);
+    }
+
+    private boolean isHorizontalMoveFree(Entity self, double targetX, double targetZ) {
+        double dx = targetX - self.getX();
+        double dz = targetZ - self.getZ();
+        if (dx == 0.0 && dz == 0.0) return true;
+
+        AABB swept = self.getBoundingBox().expandTowards(dx, 0.0, dz);
+        return mc.level.noCollision(self, swept);
+    }
+
+    private static double directDistance(double x1, double y1, double z1, double x2, double y2, double z2) {
+        double dx = x2 - x1;
+        double dy = y2 - y1;
+        double dz = z2 - z1;
+        return Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
 
     private record LandingArea(Entity self, double x, double z, double halfWidth, double height,
                                double localMinX, double localMaxX, double localMinZ, double localMaxZ) {}
 
-    private LandingArea createLandingArea(int blockX, int blockZ) {
-        Entity vehicle = mc.player.isPassenger() ? mc.player.getVehicle() : null;
-        Entity self = vehicle != null ? vehicle : mc.player;
+    private LandingArea createLandingArea(Entity self, int blockX, int blockZ, double targetX, double targetZ) {
         AABB box = self.getBoundingBox();
         double halfWidth = box.getXsize() / 2.0;
-        double px = center.get() ? blockX + 0.5 : self.getX();
-        double pz = center.get() ? blockZ + 0.5 : self.getZ();
 
         return new LandingArea(
             self,
-            px,
-            pz,
+            targetX,
+            targetZ,
             halfWidth,
             Math.max(box.getYsize(), minHeight.get()),
-            px - halfWidth - blockX,
-            px + halfWidth - blockX,
-            pz - halfWidth - blockZ,
-            pz + halfWidth - blockZ
+            targetX - halfWidth - blockX,
+            targetX + halfWidth - blockX,
+            targetZ - halfWidth - blockZ,
+            targetZ + halfWidth - blockZ
         );
     }
 
